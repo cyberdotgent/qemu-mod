@@ -16,8 +16,10 @@
 #include "qapi/error.h"
 #include "qemu/bswap.h"
 #include "qemu/coroutine.h"
+#include "qemu/error-report.h"
 #include "qemu/main-loop.h"
 #include "qemu/module.h"
+#include "qemu/timer.h"
 #include "system/block-backend.h"
 #include "system/runstate.h"
 #include "trace.h"
@@ -249,6 +251,11 @@ struct EckdCcwDevice {
     bool start_deferred;
     CCW1 deferred_ccw;
     VMChangeStateEntry *vmstate_change;
+
+    /* Deferred flush, see eckd_ccw_exec(): ms, 0 = at every program end. */
+    uint32_t flush_interval;
+    QEMUTimer *flush_timer;
+    bool flush_running;
 };
 
 static bool eckd_has_explicit_topology(EckdCcwDevice *eckd)
@@ -2125,21 +2132,71 @@ static int eckd_ccw_cmd(SubchDev *sch, CCW1 ccw)
 }
 
 /*
- * A real DASD control unit acknowledges a write once the data is in its
- * battery-backed nonvolatile storage (NVS): when a channel program ends,
- * everything it wrote survives a power loss, and z/OS and z/VSE rely on
- * that (journals, catalogs, VSAM, JES2 checkpoints).  The image writes go
- * through the host page cache or a write-back cache of the block layer, so
- * flush the backend before the final status of every channel program that
- * wrote a track.  This includes programs ending in unit check: error
- * recovery redrives a program from the failing CCW, assuming that the
- * writes before it are complete.  The flush is part of the last CCW: its
- * status is presented when the flush has completed.
+ * Write hardening.  A real DASD control unit acknowledges a write once the
+ * data is in its battery-backed nonvolatile storage (NVS): when a channel
+ * program ends, everything it wrote survives a power loss.  The guest has
+ * no flush command; the end of the program is the only hardening point.
+ *
+ * Flushing the backend at the end of every writing program gives exactly
+ * that, but costs one host flush per program, and many programs write a
+ * single track (formatting, paging): the flush then dominates the I/O
+ * time.  So by default the flush is deferred: the program ends at once,
+ * and the tracks written are flushed at most "flush-interval" ms later
+ * (default 250), in the background.  A host crash can then lose the
+ * writes of the last interval, as if the guest had stopped that much
+ * earlier.  flush-interval=0 restores the flush at every program end.
+ *
+ * With flush-interval=0, the flush is part of the last CCW (its status is
+ * presented when the flush has completed), also for programs ending in
+ * unit check: error recovery redrives a program from the failing CCW,
+ * assuming that the writes before it are complete.  A failed flush is
+ * reported as an equipment check.  With a deferred flush a failure is
+ * logged and the flush retried after the next interval.
  *
  * Channel programs which wrote nothing do not flush.  In particular, after
  * a failed flush the next Sense must not fail as well; the unhardened data
- * is flushed again by the next writing program, a reset, or unplug.
+ * is flushed again by the next writing program, a reset, or unplug.  The
+ * block layer flushes everything when the VM stops, migrates, saves a
+ * snapshot or exits.
  */
+static void eckd_schedule_flush(EckdCcwDevice *eckd)
+{
+    if (eckd->flush_timer && !timer_pending(eckd->flush_timer)) {
+        timer_mod(eckd->flush_timer,
+                  qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
+                  eckd->flush_interval);
+    }
+}
+
+static void coroutine_fn eckd_flush_co(void *opaque)
+{
+    EckdCcwDevice *eckd = opaque;
+    int ret = ckd_image_flush(&eckd->image);
+
+    if (ret < 0) {
+        warn_report_once("eckd-ccw %04x: deferred flush failed: %s; "
+                         "retrying", CCW_DEVICE(eckd)->sch ?
+                         CCW_DEVICE(eckd)->sch->devno : 0, strerror(-ret));
+    }
+    eckd->flush_running = false;
+    /* Tracks written while the flush was in flight, or a retry. */
+    if (eckd->image.dirty) {
+        eckd_schedule_flush(eckd);
+    }
+}
+
+static void eckd_flush_timer_cb(void *opaque)
+{
+    EckdCcwDevice *eckd = opaque;
+
+    if (eckd->flush_running || eckd->quiesced) {
+        eckd_schedule_flush(eckd);
+        return;
+    }
+    eckd->flush_running = true;
+    qemu_coroutine_enter(qemu_coroutine_create(eckd_flush_co, eckd));
+}
+
 static int coroutine_fn eckd_ccw_exec(EckdCcwDevice *eckd, CCW1 ccw)
 {
     SubchDev *sch = CCW_DEVICE(eckd)->sch;
@@ -2155,9 +2212,13 @@ static int coroutine_fn eckd_ccw_exec(EckdCcwDevice *eckd, CCW1 ccw)
      */
     ckd_image_revalidate(&eckd->image);
     ret = eckd_ccw_cmd(sch, ccw);
-    if (eckd->image.write_count != eckd->program_write_count &&
-        css_ccw_ends_program(sch, &ccw, ret) &&
-        ckd_image_flush(&eckd->image) < 0 && ret == 0) {
+    if (eckd->image.write_count == eckd->program_write_count ||
+        !css_ccw_ends_program(sch, &ccw, ret)) {
+        return ret;
+    }
+    if (eckd->flush_interval) {
+        eckd_schedule_flush(eckd);
+    } else if (ckd_image_flush(&eckd->image) < 0 && ret == 0) {
         /* The data did not reach stable storage: report it as a write. */
         return eckd_unit_check(eckd, SENSE_EQUIPMENT_CHECK, 0);
     }
@@ -2359,7 +2420,7 @@ static bool eckd_drained_poll(void *opaque)
 {
     EckdCcwDevice *eckd = opaque;
 
-    return eckd->co_active;
+    return eckd->co_active || eckd->flush_running;
 }
 
 static void eckd_drained_end(void *opaque)
@@ -2492,6 +2553,10 @@ static void eckd_realize(DeviceState *dev, Error **errp)
     }
     eckd->vmstate_change = qemu_add_vm_change_state_handler(
         eckd_vm_state_change, eckd);
+    if (eckd->flush_interval) {
+        eckd->flush_timer = timer_new_ms(QEMU_CLOCK_REALTIME,
+                                         eckd_flush_timer_cb, eckd);
+    }
     return;
 
 fail_sch:
@@ -2511,10 +2576,14 @@ static void eckd_unrealize(DeviceState *dev)
     EckdCcwDevice *eckd = ECKD_CCW(dev);
 
     eckd_quiesce(eckd);
+    g_clear_pointer(&eckd->flush_timer, timer_free);
+    while (eckd->flush_running) {
+        aio_poll(qemu_get_aio_context(), true);
+    }
     g_clear_pointer(&eckd->vmstate_change,
                     qemu_del_vm_change_state_handler);
     blk_set_dev_ops(eckd->blk, NULL, NULL);
-    ckd_image_close(&eckd->image);
+    ckd_image_close(&eckd->image);   /* flushes what is still dirty */
     g_clear_pointer(&eckd->write_record, g_free);
     g_clear_pointer(&eckd->format_track, g_free);
 }
@@ -2541,6 +2610,7 @@ static const Property eckd_properties[] = {
     DEFINE_PROP_UINT16("device-type", EckdCcwDevice, dev_type, 0),
     DEFINE_PROP_UINT8("device-model", EckdCcwDevice, dev_model, 0),
     DEFINE_PROP_UINT32("cylinders", EckdCcwDevice, cylinders, 0),
+    DEFINE_PROP_UINT32("flush-interval", EckdCcwDevice, flush_interval, 250),
 };
 
 /*

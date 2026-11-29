@@ -135,14 +135,34 @@ track.
 Write durability
 ----------------
 
-Like a real DASD control unit, which acknowledges a write once the data is in
-its battery-backed nonvolatile storage, the device flushes its block backend
-before it presents the final status of a channel program that wrote a track.
-The guest can therefore rely on the data surviving a host crash once the
-channel program has ended, also with ``cache=writeback`` or ``cache=none``.
-If the flush fails, the channel program ends with unit check and equipment
-check; the data is flushed again by the next channel program that writes.
-Channel programs which only read do not flush. The flushes appear in the
+A real DASD control unit acknowledges a write once the data is in its
+battery-backed nonvolatile storage: when a channel program has ended, the
+data survives a power loss. The guest has no flush command of its own; the
+end of a channel program is its only hardening point.
+
+The ``flush-interval`` property (milliseconds, default 250) sets how the
+device maps that onto its block backend:
+
+``flush-interval=0``
+  The device flushes the backend before it presents the final status of a
+  channel program that wrote a track. The data survives a host crash once
+  the program has ended, also with ``cache=writeback`` or ``cache=none``.
+  If the flush fails, the program ends with unit check and equipment check;
+  the data is flushed again by the next channel program that writes. Every
+  writing program waits for one host flush, which dominates when programs
+  write a single track each (formatting, paging).
+
+``flush-interval=N`` (N > 0)
+  The program ends at once, and the tracks written are flushed in the
+  background at most *N* ms later. After a host crash, up to the last *N* ms
+  of writes can be missing, as if the guest had stopped that much earlier;
+  whether the remaining writes are a consistent point in time depends on the
+  backend keeping write order between flushes. A failed flush is logged and
+  retried after the next interval.
+
+Channel programs which only read do not flush. The block layer flushes
+everything when the VM stops, is migrated, saves a snapshot or exits, and a
+reset or unplug flushes the device. The flushes appear in the
 ``flush_operations`` and ``failed_flush_operations`` counters of
 ``query-blockstats``.
 

@@ -479,6 +479,9 @@ void ckd_image_drop_track(CkdImage *image)
  * Make the tracks written since the last flush durable.  Nothing is done
  * when no track was written, so read-only channel programs cost nothing.
  * After a failed flush the image stays dirty and the next flush retries.
+ * The flag is cleared before the flush yields: a track stored while it is
+ * in flight (the flush may run beside a channel program, see eckd-ccw.c)
+ * marks the image dirty again and is covered by the next flush.
  */
 int ckd_image_flush(CkdImage *image)
 {
@@ -491,11 +494,12 @@ int ckd_image_flush(CkdImage *image)
     }
     stats = blk_get_stats(image->blk);
     block_acct_start(stats, &cookie, 0, BLOCK_ACCT_FLUSH);
+    image->dirty = false;
     ret = blk_flush(image->blk);
     if (ret == 0) {
         block_acct_done(stats, &cookie);
-        image->dirty = false;
     } else {
+        image->dirty = true;
         block_acct_failed(stats, &cookie);
     }
     return ret;
