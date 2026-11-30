@@ -9,6 +9,7 @@
 #include "libqtest.h"
 #include "qemu/bswap.h"
 #include "qobject/qdict.h"
+#include "qobject/qlist.h"
 #include "s390x-ccw-prog.h"
 
 #define CKD_HEADER_SIZE 512
@@ -417,6 +418,27 @@ static void test_track_cache_invalidation(void)
     unlink(image);
 }
 
+/* query-blockstats counters of drive @id. */
+static void eckd_blockstats(QTestState *qts, const char *id,
+                            int64_t *rd_bytes, int64_t *wr_bytes)
+{
+    QDict *rsp = qtest_qmp(qts, "{'execute': 'query-blockstats'}");
+    QListEntry *e;
+
+    g_assert(qdict_haskey(rsp, "return"));
+    *rd_bytes = *wr_bytes = -1;
+    QLIST_FOREACH_ENTRY(qdict_get_qlist(rsp, "return"), e) {
+        QDict *dev = qobject_to(QDict, qlist_entry_obj(e));
+        QDict *st = qdict_get_qdict(dev, "stats");
+
+        if (g_strcmp0(qdict_get_try_str(dev, "device"), id) == 0) {
+            *rd_bytes = qdict_get_int(st, "rd_bytes");
+            *wr_bytes = qdict_get_int(st, "wr_bytes");
+        }
+    }
+    qobject_unref(rsp);
+}
+
 /*
  * Write CKD takes the record identifier from the count area as given: a
  * real control unit orients by position and does not require the record
@@ -435,6 +457,7 @@ static void test_write_ckd_record_number(void)
     g_autofree char *image = ccw_prog_create_image(CCW_PROG_SID_OF(0));
     QTestState *qts;
     CcwProgIrb irb;
+    int64_t rd_bytes, wr_bytes;
     int fd;
 
     for (int i = 0; i < ECKD_R1_LENGTH; i++) {
@@ -470,6 +493,11 @@ static void test_write_ckd_record_number(void)
     g_assert_cmpint(ccw_prog_run(qts, CCW_ORB_FMT | CCW_ORB_C64, &irb), ==, 0);
     g_assert_cmphex(irb.cstat, ==, 0);
     g_assert_cmphex(irb.dstat, ==, CCW_DSTAT_CE_DE);
+
+    /* The track read and the track write show in the drive's statistics. */
+    eckd_blockstats(qts, "ckd0", &rd_bytes, &wr_bytes);
+    g_assert_cmpint(rd_bytes, >, 0);
+    g_assert_cmpint(wr_bytes, >, 0);
     qtest_quit(qts);
 
     /* Track 0/0: HA, R0, R1 unchanged, then R3, the EOF record, the end. */

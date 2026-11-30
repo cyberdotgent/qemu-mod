@@ -337,6 +337,31 @@ void ckd_image_close(CkdImage *image)
     image->blk = NULL;
 }
 
+/*
+ * Track reads and writes go through blk_pread()/blk_pwrite(), which do not
+ * account; account them here so that query-blockstats (and the management
+ * layer's disk I/O statistics built on it) sees the guest's track I/O.
+ */
+static int ckd_image_track_io(CkdImage *image, uint64_t offset, bool write)
+{
+    BlockAcctStats *stats = blk_get_stats(image->blk);
+    BlockAcctCookie cookie;
+    int ret;
+
+    block_acct_start(stats, &cookie, image->track_size,
+                     write ? BLOCK_ACCT_WRITE : BLOCK_ACCT_READ);
+    ret = write ? blk_pwrite(image->blk, offset, image->track_size,
+                             image->track, 0)
+                : blk_pread(image->blk, offset, image->track_size,
+                            image->track, 0);
+    if (ret < 0) {
+        block_acct_failed(stats, &cookie);
+    } else {
+        block_acct_done(stats, &cookie);
+    }
+    return ret;
+}
+
 int ckd_image_load_track(CkdImage *image, uint16_t cylinder, uint16_t head)
 {
     uint64_t track_number;
@@ -353,7 +378,7 @@ int ckd_image_load_track(CkdImage *image, uint16_t cylinder, uint16_t head)
 
     track_number = (uint64_t)cylinder * image->heads + head;
     offset = CKD_IMAGE_HEADER_SIZE + track_number * image->track_size;
-    ret = blk_pread(image->blk, offset, image->track_size, image->track, 0);
+    ret = ckd_image_track_io(image, offset, false);
     if (ret < 0) {
         image->track_loaded = false;
         return ret;
@@ -406,7 +431,7 @@ int ckd_image_store_track(CkdImage *image, uint16_t cylinder, uint16_t head,
     offset = CKD_IMAGE_HEADER_SIZE + track_number * image->track_size;
     image->dirty = true;
     image->write_count++;
-    ret = blk_pwrite(image->blk, offset, image->track_size, image->track, 0);
+    ret = ckd_image_track_io(image, offset, true);
     if (ret < 0) {
         image->track_loaded = false;
         return ret;
